@@ -1,0 +1,85 @@
+stages:
+  - lint
+  - test
+  - build
+  - scan
+  - publish
+  - sbom
+  - sign
+  - gate
+
+variables:
+  HARBOR_REGISTRY: harbor.local
+  IMAGE_BASE: $HARBOR_REGISTRY/apps
+  COMMIT: $CI_COMMIT_SHORT_SHA
+  GIT_STRATEGY: fetch
+  services_list: "policy-engine sbom-service verification-service release-gate audit-dashboard"
+  HARBOR_PROJECT: apps
+  HARBOR_API: https://harbor.local/api/v2.0
+
+.services_list: &services_list ["policy-engine", "sbom-service",
+  "verification-service", "release-gate", "audit-dashboard"]
+
+lint:
+  stage: lint
+  script:
+    - ruff check services/
+
+test:
+  stage: test
+  script:
+    - PYTHONPATH=services pytest tests/ --cov=services --cov-report=term-missing
+  coverage: '/TOTAL.*\s+(\d+%)$/'
+
+build:
+  stage: build
+  script:
+    - for d in ${services_list[@]}; do docker build -t local/$d:$COMMIT services/$d; done
+
+scan:
+  stage: scan
+  script:
+    - FAIL=0
+    - for d in ${services_list[@]}; do trivy image --exit-code 0 --format json --output /tmp/scan-$d.json local/$d:$COMMIT; CRIT=$(jq '[.Results[]?.Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' /tmp/scan-$d.json); echo "$d critical=$CRIT"; if [ "$CRIT" -gt 0 ]; then FAIL=1; fi; done
+    - exit $FAIL
+
+publish:
+  stage: publish
+  script:
+    - docker login -u "$HARBOR_USER" -p "$HARBOR_TOKEN" $HARBOR_REGISTRY
+    - for d in ${services_list[@]}; do docker tag local/$d:$COMMIT $IMAGE_BASE/$d:$COMMIT; docker push $IMAGE_BASE/$d:$COMMIT; done
+    - |
+      for d in ${services_list[@]}; do
+        docker tag local/$d:$COMMIT $IMAGE_BASE/$d:latest
+        ok=""
+        for i in $(seq 1 24); do
+          if docker push $IMAGE_BASE/$d:latest; then ok="yes"; echo "$d: latest опубликован (attempt=$i)"; break; fi
+          echo "$d: Harbor ещё не открыл артефакт, ждём 5с (attempt=$i)"
+          sleep 5
+        done
+        [ -n "$ok" ] || { echo "$d: push latest не прошёл за 120с"; exit 1; }
+      done
+    - for d in ${services_list[@]}; do docker tag local/$d:$COMMIT $IMAGE_BASE/$d:latest; docker push $IMAGE_BASE/$d:latest; done
+
+sbom:
+  stage: sbom
+  script:
+    - docker login -u "$HARBOR_USER" -p "$HARBOR_TOKEN" $HARBOR_REGISTRY
+    - for d in ${services_list[@]}; do docker pull $IMAGE_BASE/$d:$COMMIT; DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' $IMAGE_BASE/$d:$COMMIT | cut -d@ -f2); syft $IMAGE_BASE/$d:$COMMIT -o spdx-json > /tmp/sbom-$d.json; curl -sf -X POST $SBOM_URL/sbom -H "Content-Type:application/json" -d "{\"digest\":\"$DIGEST\",\"sbom\":$(cat /tmp/sbom-$d.json)}"; done
+
+sign:
+  stage: sign
+  script:
+    - echo "$COSIGN_KEY" > /tmp/cosign.key
+    - chmod 600 /tmp/cosign.key
+    - for d in ${services_list[@]}; do cosign sign --yes --key /tmp/cosign.key --tlog-upload=false --allow-insecure-registry $IMAGE_BASE/$d:$COMMIT; done
+    - rm -f /tmp/cosign.key
+
+gate:
+  stage: gate
+  script:
+    - docker login -u "$HARBOR_USER" -p "$HARBOR_TOKEN" $HARBOR_REGISTRY
+    - FAIL=0
+    - for d in ${services_list[@]}; do docker pull $IMAGE_BASE/$d:$COMMIT > /dev/null; DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' $IMAGE_BASE/$d:$COMMIT | cut -d@ -f2); REF=$IMAGE_BASE/$d:$COMMIT; RESP=$(curl -sf -X POST $GATE_URL/verdict -H "Content-Type:application/json" -d "{\"image\":\"$REF\",\"digest\":\"$DIGEST\",\"repository\":\"apps/$d\",\"pipeline_id\":\"$CI_PIPELINE_ID\",\"commit_sha\":\"$COMMIT\"}"); echo "$d $RESP"; DEC=$(echo "$RESP" | jq -r .decision); if [ "$DEC" != "allow" ]; then FAIL=1; fi; done
+    - if [ "$FAIL" = "1" ]; then echo "RELEASE GATE deny — публикация в prod запрещена"; exit 1; fi
+    - echo "RELEASE GATE — все артефакты получили allow"
